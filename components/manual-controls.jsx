@@ -77,14 +77,25 @@ export function ManualControls() {
   const serverBusy = Boolean(simulation?.executing);
   const busy = action != null || serverBusy;
   const hasScenario = Boolean(simulation?.scenarioId);
+  const executionMode = simulation?.executionMode ?? 'manual';
+  const block = data?.blockchain;
+  const readOnly = block?.mode === 'legacy';
+  const executionBlocked = block?.mode === 'error';
+  const automaticReady =
+    executionMode === 'automatic' && block?.mode === 'connected';
   const canExecute =
     hasScenario &&
     !serverBusy &&
     action == null &&
+    !readOnly &&
+    !executionBlocked &&
     (simulation?.pendingMatchCount ?? simulation?.proposedMatchCount ?? 0) > 0;
 
   const meta = statusMeta(simulation);
-  const visibleError = error || (simulation?.workflowStatus === 'error' ? simulation?.lastError : null);
+  const visibleError =
+    error ||
+    (simulation?.workflowStatus === 'error' ? simulation?.lastError : null) ||
+    (executionBlocked ? block.reason || block.lastError : null);
 
   async function run() {
     if (busy) return;
@@ -117,19 +128,25 @@ export function ManualControls() {
   }
 
   return (
-    <section className="manual-controls" aria-label="Manual simulation controls">
+    <section className="manual-controls" aria-label="Simulation controls">
       <div className="manual-controls-status">
         <span className="manual-controls-icon">
           <IconActivity />
         </span>
         <div className="manual-controls-copy">
           <div className="manual-controls-title-row">
-            <span className="manual-controls-title">Manual workflow</span>
+            <span className="manual-controls-title">
+              {automaticReady ? 'Automatic workflow' : 'Manual workflow'}
+            </span>
             <StatusPill status={meta.pill}>
               {workflowStatusLabel(simulation?.workflowStatus)}
             </StatusPill>
           </div>
-          <p className="manual-controls-detail">{meta.detail}</p>
+          <p className="manual-controls-detail">
+            {automaticReady
+              ? `${meta.detail} Valid proposals execute automatically; each buyer wallet signs, pays the seller and covers gas.`
+              : meta.detail}
+          </p>
         </div>
       </div>
 
@@ -141,7 +158,11 @@ export function ManualControls() {
           disabled={busy}
         >
           <IconActivity />
-          {action === 'simulate' ? 'Running simulation…' : 'Run simulation'}
+          {action === 'simulate'
+            ? 'Running simulation…'
+            : automaticReady
+              ? 'Run simulation & execute'
+              : 'Run simulation'}
         </button>
         <button
           type="button"
@@ -150,11 +171,15 @@ export function ManualControls() {
           disabled={!canExecute}
         >
           <IconExchange />
-          {action === 'execute' || serverBusy
-            ? 'Executing…'
-            : simulation?.executionCompleted
-              ? 'Execution completed'
-              : 'Execute exchanges'}
+          {readOnly
+            ? 'Legacy read-only'
+            : executionBlocked
+              ? 'Execution blocked'
+              : action === 'execute' || serverBusy
+                ? 'Executing…'
+                : simulation?.executionCompleted
+                  ? 'Execution completed'
+                  : 'Execute exchanges'}
         </button>
       </div>
 

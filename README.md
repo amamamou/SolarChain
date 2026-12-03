@@ -1,369 +1,394 @@
 # SolarChain
 
-SolarChain is a university-project dashboard for a four-household peer-to-peer solar microgrid. It creates **on-demand** smart-meter scenarios, matches solar surplus with household demand, and records the resulting energy-token transfers — either on an Ethereum-compatible chain or in a clearly labelled local simulation ledger.
+SolarChain is a university-project dashboard for a four-household peer-to-peer solar microgrid. It creates **on-demand** smart-meter scenarios, matches solar surplus with household demand, and settles eligible exchanges through a buyer-paid smart-contract flow on Ethereum Sepolia. The **buyer's household wallet signs `buyEnergy()` and sends the quoted ETH payment**; the contract forwards the payment to the seller and updates the energy-token balances.
 
-The application implements exactly three features:
+The application has four views — **Overview**, **Households**, **Energy Exchanges** and **Transaction History** — and three core behaviours:
 
 1. **Smart-meter simulation** for four virtual households.
-2. **Manual, validated P2P exchange** of energy tokens.
-3. **Transaction history** with seller, buyer, kWh, billing amount, timestamp, blockchain hash and status.
+2. **Validated buyer-paid P2P exchange**: the buyer signs and pays, while the contract transfers energy credits and forwards ETH to the seller.
+3. **Transaction history** with buyer, seller, outer transaction sender and contract recipient, internal seller payment, kWh, billing amount, timestamp, hash and status.
 
-There are four views — **Overview**, **Households**, **Energy Exchanges** and **Transaction History**. There is no browser wallet, no payment gateway, no cryptocurrency trading, no governance, no AI and no IoT integration.
-
-Energy tokens are bookkeeping units: **1 token = 1 kWh** with 18 decimals. They are not tradable assets, and the euro amounts shown are informational billing values only.
+There is no browser wallet, card payment gateway, cryptocurrency trading, governance, AI or IoT integration. Energy credits are accounted for by the smart contract (1 credit = 1 kWh, represented with 18 decimals). In connected buyer-paid mode, ETH is transferred by the contract to the seller; the EUR amount is the billing quote used to calculate that ETH payment.
 
 ---
 
 ## Contents
 
-- [Technology](#technology)
+- [Architecture](#architecture)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
-- [Operating modes](#operating-modes)
-- [Manual workflow](#manual-workflow)
-- [Simulation and matching model](#simulation-and-matching-model)
+- [Execution modes](#execution-modes)
+- [Workflow](#workflow)
 - [Smart contract](#smart-contract)
-- [Gas handling and failure messages](#gas-handling-and-failure-messages)
+- [Deploying the household-wallet contract](#deploying-the-household-wallet-contract)
+- [Wallet and gas handling](#wallet-and-gas-handling)
 - [History and persistence](#history-and-persistence)
 - [HTTP API](#http-api)
+- [Tests and verification](#tests-and-verification)
 - [Project structure](#project-structure)
-- [Deploying and connecting a contract](#deploying-and-connecting-a-contract)
-- [Verification](#verification)
-- [Troubleshooting](#troubleshooting)
+- [Current deployment status](#current-deployment-status)
 - [Security notes](#security-notes)
+- [Troubleshooting](#troubleshooting)
 - [Limitations](#limitations)
 
 ---
 
-## Technology
+## Dashboard screenshots
+
+The screenshots below show the four main SolarChain views. They are stored in the `images/` folder, so keep that folder beside this README when copying the documentation into the project.
+
+### Overview
+![SolarChain overview](images/01-overview.png)
+
+### Households
+![SolarChain households](images/02-households.png)
+
+### Energy Exchanges
+![SolarChain energy exchanges](images/03-energy-exchanges.png)
+
+### Transaction History
+![SolarChain transaction history](images/04-transaction-history.png)
+
+---
+
+## Architecture
+
+```text
+Browser (Next.js dashboard)
+        │  GET /api/state, GET /api/transactions
+        │  POST /api/simulate, /api/execute, /api/execute-match, /api/execution-mode
+        ▼
+Node.js custom server (server.mjs)
+        │
+        ├── simulation.js ── matching.js ── households.js
+        │       scenarios, proposals, history, accounting
+        │
+        └── blockchain.js ── household-wallets.js
+                │
+                ├── reads contract state and EnergyTransferred events
+                └── selects the SELLER's own signer and submits
+                        buyEnergy(sellerId, amount)
+                        from seller wallet → contract, value 0 ETH
+```
+
+The backend supplies the seller household ID and energy amount to `buyEnergy()`. The contract derives the buyer from `msg.sender`, validates the buyer and seller, updates energy-credit balances, and forwards the ETH payment to the seller. The administrator manages contract configuration but is not the recipient of household payments.
 
 | Layer | Technology |
 | --- | --- |
 | Frontend | Next.js 15 (JavaScript, App Router), React 19 |
-| Backend | One custom Node.js HTTP server (`server.mjs`) that also serves Next.js |
-| Smart contract | Solidity `^0.8.20` (`contracts/SolarChainEnergy.sol`) |
+| Backend | Custom Node.js HTTP server serving Next.js and the API |
+| Smart contract | Solidity `^0.8.20`, compiled with `0.8.26` |
 | Chain library | ethers v6 (`6.17.0`) |
-| Styling | Plain CSS with CSS variables; no UI component library |
-| Configuration | Minimal `.env` loader; no dotenv dependency |
-
-The dashboard polls the backend for display only. **Every state-changing action is an explicit user click.**
+| Chain | Sepolia, chain ID `11155111` |
+| Styling | Plain CSS with CSS variables |
 
 ---
 
 ## Quick start
 
-### Requirements
-
-- Node.js 20+ recommended (Next.js 15 requires 18.18+)
-- npm
-
-No `.env` file is required for simulation mode.
+Requirements: Node.js 20+ and npm.
 
 ```bash
 npm install
 npm run dev
 ```
 
-Open <http://localhost:3000>. If your browser has a cached redirect, use <http://127.0.0.1:3000>. For LAN access, use the host IP, for example `http://192.168.56.1:3000`.
+Open <http://localhost:3000>. `npm run dev` runs `node server.mjs`, not `next dev` directly. Development and production use separate caches (`.next-dev` and `.next`) to avoid stale route manifests.
 
-`npm run dev` starts `node server.mjs`, **not** `next dev` directly. Development uses an isolated `.next-dev` cache; production uses `.next`. Mixing the two previously caused stale route manifests and 404s, so they are deliberately separated in `next.config.mjs`.
-
-Startup output shows the active mode:
-
-```text
-  SolarChain · P2P solar energy microgrid
-  Local:    http://localhost:3000
-  Mode:     blockchain connected · sepolia · 0x339F...6460
-  Workflow: manual · Run simulation → Execute exchanges
-```
-
-If port 3000 is already in use, the server logs a clear `EADDRINUSE` message and exits instead of leaving an orphan process behind. Stop the existing server before starting another one.
-
-### Production build
+Production:
 
 ```bash
 npm run build
 npm run start
 ```
 
-`npm run start` runs the same custom server with `--prod` and serves the optimized `.next` build.
+Startup output reports the active mode, for example:
+
+```text
+  SolarChain · P2P solar energy microgrid
+  Local:    http://localhost:3000
+  Mode:     legacy contract read-only · 0x339F...6460 (deploy the household-wallet contract)
+  Workflow: manual · Run simulation → Execute exchanges
+```
+
+If no chain is configured, the app runs in the clearly labelled local simulation mode. There are no timer-driven transactions or settlements.
 
 ---
 
 ## Configuration
 
-Copy the example file and edit only what you need:
-
-```bash
-cp .env.example .env
-```
-
-`server/config.js` reads `.env` from the current working directory. Existing `process.env` values take precedence over file values.
+Copy `.env.example` to `.env` and fill only what you need. `.env` is Git-ignored. Existing `process.env` values take precedence over file values.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PORT` | `3000` | HTTP port for the dashboard and API. |
-| `SCENARIO_WINDOW_HOURS` | `0.25` (falls back to `SETTLEMENT_WINDOW_HOURS`) | Energy window represented by one simulation run. `0.25` = 15 minutes. |
-| `TARIFF_EUR_PER_KWH` | `0.18` | Simulation-mode billing tariff. Set to `0` to hide costs. Ignored when connected; the contract tariff is authoritative. |
-| `RPC_URL` | empty | JSON-RPC endpoint of an Ethereum-compatible chain. |
-| `CONTRACT_ADDRESS` | empty | Address of the deployed `SolarChainEnergy` contract. |
-| `OPERATOR_PRIVATE_KEY` | empty | Private key of the **deployer / contract owner**. Required for connected mode. Never commit or share it. |
-| `EXPLORER_URL` | empty | Optional block explorer base URL, e.g. `https://sepolia.etherscan.io`. Adds explorer links to hashes. |
-| `CHAIN_FROM_BLOCK` | `0` | First block scanned for `EnergyTransferred` events. Use the deployment block to shorten startup. |
+| `PORT` | `3000` | HTTP port. |
+| `SCENARIO_WINDOW_HOURS` | `0.25` | Energy window represented by one simulation (`0.25` = 15 minutes). |
+| `TARIFF_EUR_PER_KWH` | `0.18` | Simulation billing tariff. Connected mode uses the contract tariff. |
+| `EXECUTION_MODE` | `manual` | Initial UI mode: `manual` or `automatic`. |
+| `RPC_URL` | empty | Sepolia JSON-RPC endpoint (for example a Tenderly gateway). |
+| `CONTRACT_ADDRESS` | empty | Active `SolarChainEnergy` deployment. |
+| `EXPECTED_CHAIN_ID` | `11155111` | Safety check; startup fails if the RPC reports another chain. |
+| `EXPLORER_URL` | empty | Explorer base URL, e.g. `https://sepolia.etherscan.io`. |
+| `CHAIN_FROM_BLOCK` | `0` | First block scanned for active-contract events. |
+| `LEGACY_CONTRACT_ADDRESS` | empty | Old owner-only deployment, read-only for history. |
+| `LEGACY_CHAIN_FROM_BLOCK` | `0` | Deployment block of the legacy contract. |
+| `HOUSEHOLD_1_PRIVATE_KEY` … `HOUSEHOLD_4_PRIVATE_KEY` | empty | Household signing keys used by the configured buyer-paid execution flow. Never commit them. |
+| `HOUSEHOLD_1_ADDRESS` … `HOUSEHOLD_4_ADDRESS` | defaults for H-02–H-04; H-01 requires a replacement | Public addresses used to cross-check each key. |
 
-`SIMULATION_TICK_MS` and `SETTLEMENT_INTERVAL_MS` appear in `.env.example` as historical settings but are **ignored**: there are no timer-driven samples or settlements in this version.
-
-`.env`, `simulated-ledger.json` and `*.log` are ignored by Git.
-
----
-
-## Operating modes
-
-The sidebar and history banner always state which ledger is active.
-
-| Mode | When | Behaviour |
-| --- | --- | --- |
-| **Simulation** | No chain variables configured | Executed exchanges become `Simulated` records in the local ledger. Label: *Simulation ledger · Not on-chain*. |
-| **Connected** | `RPC_URL`, `CONTRACT_ADDRESS`, `OPERATOR_PRIVATE_KEY` all set and validated | Executed exchanges call `transferEnergy` on-chain. History rows are reconstructed from contract events. Label: *Ethereum connected*. |
-| **Error / unavailable** | Configuration is incomplete/invalid, or the RPC/contract check fails | The app stays labelled as unavailable and falls back to the local simulation ledger. No automatic transfer is attempted. |
-
-At startup the backend checks chain ID, contract bytecode, owner address, four registered households, tariff and existing events. Connected mode is reported **only after** these checks succeed. The derived operator address must equal the contract `owner`; otherwise startup enters the error state.
+The old `OPERATOR_PRIVATE_KEY` is intentionally **not supported**. There is no operator fallback: if a household key is missing, invalid, duplicated or does not match the on-chain registration, the app refuses connected mode.
 
 ---
 
-## Manual workflow
+## Execution modes
 
-The intended sequence is shown in the UI and enforced by the server:
+The UI exposes two modes; the server enforces them.
 
-```text
-Run simulation → Review proposals → Execute exchanges → View results
+| Mode | Behaviour |
+| --- | --- |
+| **Manual** (default) | Run simulation, review proposals, then click **Execute exchange** or **Execute all remaining exchanges**. |
+| **Automatic** | After a successful simulation, every eligible proposal is submitted automatically with its buyer's wallet. Receipts and events are verified before a row becomes Confirmed. |
+
+Automatic execution is allowed **only** when the active contract is the household-wallet contract and `blockchain.mode === 'connected'`. In simulation, legacy or error mode it stays inactive. Switching mode does not send a transaction, and there is no polling or timer that submits transactions. One simulation request can trigger at most one automatic execution pass. Duplicate execution by scenario/match key, transaction hash or transfer ID is rejected.
+
+```
+Run simulation → [automatic: buyer signs] → receipt + event verification → balances/history refresh
+Run simulation → review → [manual: buyer signs] → receipt + event verification → balances/history refresh
 ```
 
-1. **Run simulation** creates one scenario (`SCN-000001`, `SCN-000002`, …) with new meter readings and up to three proposed matches. Nothing is transferred.
-2. **Review proposals** in Energy Exchanges. Each card shows seller, buyer, kWh, estimated cost and status.
-3. **Execute exchanges**:
-   - use **Execute exchange** on one card, or
-   - use **Execute all remaining exchanges** for the rest.
-4. **View results** in the cards, in Recently executed, and in Transaction History.
-
-Important guarantees:
-
-- No transaction is sent by a timer, page load, polling request or server restart.
-- While an execution is in progress, all execution controls are disabled.
-- A successful card becomes `Executed` with a transaction hash (connected) or a simulated record (fallback).
-- A failed card explains what happened in plain language and gives one next step. Raw RPC/revert text is written to the server log, not shown in the card.
-- The **Retry** button remains available only when retrying is safe. Once a transaction hash exists, retrying is disabled to prevent duplicate submissions. The engine also rejects duplicates by scenario/match key, transaction hash and transfer ID.
-- Meter readings stay unchanged until the next **Run simulation**. Energy-token balances and history change only after a successful execution.
+Failed or pending submissions are shown as **Failed** or **Pending**, never as Confirmed, and are excluded from settled kWh/cost totals.
 
 ---
 
-## Simulation and matching model
+## Workflow
 
-### Households
+1. **Run simulation** creates one scenario (`SCN-000001`, …) with readings and up to three proposals. Nothing is transferred.
+2. **Review proposals.** Each card shows seller, buyer, kWh, estimated cost, seller signing wallet and status.
+3. **Execute** manually or let automatic mode execute eligible proposals.
+4. **Confirm.** A row becomes Confirmed only after:
+   - the receipt status is `1`;
+   - the actual sender equals the registered buyer household wallet;
+   - the outer transaction recipient is the configured SolarChain contract;
+   - the transaction ETH value matches the quoted payment;
+   - the contract's internal ETH transfer pays the registered seller wallet;
+   - the relevant energy-transfer event and token movements match the buyer, seller and amount.
+5. **Refresh.** On-chain balances, wallet gas status and history are re-read from the chain.
 
-All four households have both a PV array and an electrical load; no household is permanently a seller or buyer.
-
-| ID | Household | PV capacity | Load range |
-| --- | --- | ---: | ---: |
-| H-01 | Aurora House | 7.4 kW | 3.0–6.0 kW |
-| H-02 | Helios House | 6.6 kW | 3.4–7.0 kW |
-| H-03 | Cedar House | 5.8 kW | 2.1–5.4 kW |
-| H-04 | Meridian House | 5.4 kW | 3.6–7.0 kW |
-
-Each run randomises which two households are sellers and which two are buyers, applies a shared daylight factor, per-household orientation/phase offsets, and household-specific load patterns. Roles are derived from the generated readings: a household is a producer when `surplusKw > 0.05`, a consumer when `deficitKw > 0.05`, otherwise balanced.
-
-### Matching rules
-
-`server/matching.js` greedily allocates surplus to deficit:
-
-- seller offer = `surplusKw × windowHours`, capped by the seller's energy-token balance;
-- buyer need = `deficitKw × windowHours`, capped by remaining quota headroom;
-- only amounts ≥ **0.10 kWh** are proposed (this equals the contract `MIN_TRANSFER`);
-- amounts are rounded down to 0.01 kWh;
-- the largest surplus is offered to the largest deficit first;
-- the same energy is consumed once per scenario;
-- at most **three** proposals per scenario.
-
-Initial balance is 36 kWh and quota is 72 kWh per household. In connected mode these values and the tariff come from the contract.
-
-### Units
-
-| Unit | Meaning |
-| --- | --- |
-| kW | Instantaneous production / consumption in the latest scenario. |
-| kWh | Energy in one window, transferred amount, token balance, quota and history amount. |
-| EUR | Informational billing amount at the active tariff. A positive transfer always displays at least €0.01. No payment occurs. |
+A transaction hash that has been submitted is never retried automatically, which prevents duplicate transfers. If the receipt is missing after the timeout, the row is Pending with the real hash. If the receipt exists but validation fails, the row is Failed.
 
 ---
 
 ## Smart contract
 
-`contracts/SolarChainEnergy.sol` is intentionally small:
+`contracts/SolarChainEnergy.sol` preserves the original accounting rules while changing authorization:
 
-- registers four households in the constructor;
-- initial balance `36 * 1e18`, quota `72 * 1e18`, tariff `18` cents/kWh;
-- `transferEnergy(uint256 sellerId, uint256 buyerId, uint256 amount)` is `onlyOwner`;
-- validates `sellerId != buyerId`, `amount >= MIN_TRANSFER`, existing households, seller balance and buyer quota;
-- increments `transferCount` and emits `EnergyTransferred(transferId, sellerId, buyerId, amount, costCents, timestamp)`;
-- exposes `getHousehold`, `owner`, `householdCount`, `transferCount`, `tariffCentsPerKWh` and `UNIT`.
+- four households registered in the constructor;
+- initial balance `36 * 1e18`, quota `72 * 1e18`, tariff `18` cents/kWh, minimum `0.1 kWh`;
+- `registerHouseholdWallet(uint256 householdId, address wallet)` — admin only, one wallet per household, reverse lookup enforced;
+- `buyEnergy(uint256 sellerId, uint256 amount)` — buyer is derived from `msg.sender`; seller is supplied as the target household; buyer signs and pays;
+- seller must have enough tokens; buyer must stay within quota;
+- increments `transferCount` and emits the unchanged event:
 
-It does **not** implement ERC-20, minting, burning, payments, governance or external calls.
-
-The checked-in `contracts/SolarChainEnergy.abi.json` matches the compiled ABI. To recompile with solc `0.8.26`:
-
-```bash
-solc --abi --bin --optimize --evm-version paris -o build contracts/SolarChainEnergy.sol
+```solidity
+EnergyTransferred(
+  uint256 indexed transferId,
+  uint256 indexed sellerId,
+  uint256 indexed buyerId,
+  uint256 amount,
+  uint256 costCents,
+  uint256 timestamp
+)
 ```
 
-`--evm-version paris` is useful for older local chains such as Ganache 7; modern public chains accept the default target.
+The owner is an administrator only: it can register/replace household wallets and update the tariff. It cannot initiate a household purchase on behalf of a buyer.
 
-### Current Sepolia deployment
+Recompile with:
 
-This is information about the deployment used during development, not a hardcoded value in the source:
+```bash
+npx --yes solc@0.8.26 --abi --bin -o .contract-build contracts/SolarChainEnergy.sol
+```
 
-| Item | Value |
-| --- | --- |
-| Network | Sepolia, chain ID `11155111` |
-| Contract | `0x339F603E611f7085f12De695f80a568fdC716460` |
-| Deployment block | `12220347` |
-| Owner / operator | `0x6B3a67e9bc9C775f9d31eAc7bAF9fb001642f0aF` |
-| Explorer | <https://sepolia.etherscan.io> |
-| Recommended `CHAIN_FROM_BLOCK` | `12220347` |
-
-No private key is stored in this repository.
+The checked-in `contracts/SolarChainEnergy.abi.json` is the pretty-printed solc output. `npm test` checks the ABI shape, including the `buyEnergy` function and the energy-transfer event.
 
 ---
 
-## Gas handling and failure messages
+## Deploying the household-wallet contract
 
-`server/blockchain.js` estimates gas with `contract.transferEnergy.estimateGas(...)` and applies a **20% safety margin** before submitting the transaction. This replaced a hardcoded `150000` limit that was below the ~`167513` gas required by this contract and caused every transfer to exhaust its gas and revert.
+The new contract has **not** been deployed by this repository. Deployment is manual in Remix.
 
-When a transfer fails, the exchange card shows a short explanation instead of raw blockchain text:
+1. Open `contracts/SolarChainEnergy.sol` in Remix.
+2. Compile with Solidity `0.8.26` (optimization optional).
+3. Deploy from a dedicated admin account on Sepolia. This account becomes `owner`.
+4. From the same admin account, register the four household wallets:
 
-- before submission: *"The network transaction could not complete, so no energy was moved. The platform is correcting the network transaction parameters. You can retry this exchange from the card."*
-- after submission: the same explanation plus *"No second transfer will be submitted; run a new simulation to try again."*
+   ```text
+   registerHouseholdWallet(1, <Aurora replacement address>)
+   registerHouseholdWallet(2, 0x6E25Ef91Ed5122E6b54FDE38712Cc11Ab37f0152)
+   registerHouseholdWallet(3, 0xD2F43390ED22D2552CEc5F1E28B3C222d3f78355)
+   registerHouseholdWallet(4, 0xE9995dAf1da4D482159fB3e36118F517EAE95436)
+   ```
 
-Raw errors remain in the server console for debugging. Nonce handling, retry-once-for-nonce-errors logic and the manual flow are unchanged.
+   The Aurora address must be a **new** wallet. The old operator/Aurora address `0x6B3a67e9bc9C775f9d31eAc7bAF9fb001642f0aF` must not be registered or reused.
+5. Fund each household seller wallet with a small amount of SepoliaETH. Gas is paid by the buyer, not by the admin.
+6. Configure `.env`:
 
-Balances are refreshed from the chain before validation and **only written back to the UI after** a receipt with status `1` and an `EnergyTransferred` event. Failed transfers do not deduct balances or add history records.
+   ```dotenv
+   RPC_URL=https://your-sepolia-rpc.example
+   CONTRACT_ADDRESS=0xYourNewContract
+   EXPECTED_CHAIN_ID=11155111
+   EXPLORER_URL=https://sepolia.etherscan.io
+   CHAIN_FROM_BLOCK=<new deployment block>
+
+   LEGACY_CONTRACT_ADDRESS=0x339F603E611f7085f12De695f80a568fdC716460
+   LEGACY_CHAIN_FROM_BLOCK=12220347
+   ```
+
+7. Add all four household keys and public addresses to `.env`. Never paste them into chat, Git, screenshots or logs.
+8. Restart the server. Connected mode is reported only after startup verifies:
+   - chain ID `11155111`;
+   - contract bytecode;
+   - four households;
+   - all four configured keys derive their configured addresses;
+   - each address is registered in `householdWallets` and maps back through `householdIdByWallet`;
+   - no two households share a wallet.
+9. Run a **small manual transfer** only after explicit authorization to use Sepolia. Verify the sender on Etherscan is the buyer's wallet, `To` is the contract, `Value` is 0 ETH, and the event matches the proposal.
+
+Until the new contract is deployed, keep `CONTRACT_ADDRESS` pointed at the legacy address. The app then runs in **legacy read-only** mode: history and balances are visible, no new transfer can be submitted.
+
+---
+
+## Wallet and gas handling
+
+`server/household-wallets.js` owns four independent `ethers.Wallet` instances, all connected to the same Sepolia provider.
+
+- Private keys are read only from the server environment.
+- Addresses are derived from the keys and compared with the configured address.
+- Duplicate wallets are rejected.
+- On-chain registration is authoritative; a mismatch stops startup.
+- Pending nonces are tracked per wallet, so one household never consumes another's nonce.
+- Gas price and balance are checked per seller wallet before submission.
+- The API and UI expose only public addresses, gas balances, nonce and status; never keys.
+
+`server/blockchain.js` estimates gas with the real buyer signer, applies a 20% margin, submits `buyEnergy(sellerId, amount)` with value 0, waits for a receipt, and verifies the sender, recipient, value and event. It does not use an operator signer anywhere.
+
+---
+
+### Understanding the Etherscan transaction fields
+
+For a buyer-paid contract call, Etherscan's top-level fields are expected to show:
+
+- **From:** the buyer household wallet that signed `buyEnergy()`.
+- **To:** the SolarChain smart-contract address called by the buyer.
+- **Internal ETH transfer:** the contract sends the payment to the seller household wallet.
+
+Therefore, the seller is not expected to appear in the outer transaction's `To` field. The dashboard must validate and display the outer transaction and the internal seller payment as separate facts.
 
 ---
 
 ## History and persistence
 
-| Record type | ID format | Source | Hash | Persistence |
-| --- | --- | --- | --- | --- |
-| Confirmed on-chain | `TX-000001` | `EnergyTransferred` contract events | Real tx hash | On-chain; reloaded on every startup |
-| Simulated / fallback | `SIM-000001` | Local execution in simulation or fallback mode | None (`Off-chain`) | `simulated-ledger.json`, ignored by Git |
+| Record | ID format | Source | Trust level |
+| --- | --- | --- | --- |
+| Current on-chain | `TX-000001` | New contract `EnergyTransferred` events | Confirmed, immutable |
+| Legacy on-chain | `LEGACY-000001` | Old owner-only deployment events | Confirmed on the old contract, labelled Legacy |
+| Simulated | `SIM-000001` | Local ledger in simulation/fallback mode | Off-chain, not immutable |
+| Submitted failure | `FAILED-000001` | Real hash but rejected/unconfirmed transaction | Not settled |
+| Submitted pending | `PENDING-000001` | Real hash, no receipt yet | Not settled |
 
-On startup in connected mode, persisted simulated records are **merged with** on-chain events instead of being replaced, and every row keeps its explicit `Confirmed` or `Simulated` label. The history page supports newest-first ordering, explorer links, copy buttons and pagination (10 per page).
+The history table shows seller/buyer household names and wallets, outer transaction `From` (buyer), outer `To` (contract), internal ETH payment recipient (seller), ETH value, block, hash, explorer link and status. Legacy rows are visually separated and explicitly say **Legacy operator-signed**. Pending/failed rows are never counted as confirmed and never contribute to settled totals.
 
-Scenario proposals and execution status are in memory and reset on restart. Simulated records and on-chain history survive restarts.
+`simulated-ledger.json` is generated, Git-ignored and holds only simulated rows. Current and legacy on-chain history is reconstructed from events at startup. Scenario proposals and execution state are in memory and reset on restart.
 
 ---
 
 ## HTTP API
 
-All responses are JSON with `Cache-Control: no-store`.
+| Method | Endpoint | Action |
+| --- | --- | --- |
+| `GET` | `/api/state` | Dashboard state |
+| `GET` | `/api/transactions` | Full history |
+| `POST` | `/api/simulate` | Generate one scenario; may auto-execute eligible proposals |
+| `POST` | `/api/execution-mode` | Body `{"mode":"manual"}` or `{"mode":"automatic"}` |
+| `POST` | `/api/execute-match` | Body `{"matchId":"M-1"}` |
+| `POST` | `/api/execute` | Execute all remaining proposals |
 
-| Method | Endpoint | Action | Success | Failure |
-| --- | --- | --- | --- | --- |
-| `GET` | `/api/state` | Read dashboard state | `200` | `500` |
-| `GET` | `/api/transactions` | Read full history | `200` | `500` |
-| `POST` | `/api/simulate` | Generate one scenario and proposals | `200` | `409` conflict / `400` |
-| `POST` | `/api/execute-match` | Execute one proposal; body `{"matchId":"M-1"}` | `200` | `409` conflict / `400` |
-| `POST` | `/api/execute` | Execute all remaining proposals | `200` | `409` conflict / `400` |
+`GET` endpoints are read-only. `POST /api/simulate` changes scenario data and can submit only when automatic mode is enabled and the household-wallet contract is connected. The two execute endpoints require an explicit user click. All responses are JSON with `no-store`.
 
-`GET` endpoints are read-only. `POST /api/simulate` changes only in-memory scenario data. Only the two execute endpoints can submit a blockchain transaction, and only when the backend is connected and the user explicitly called them.
+`GET /api/state` includes simulation/execution mode, proposal counts, wallet statuses, gas balances, households, chart, matches, recent transactions and the blockchain status. `blockchain.mode` is one of `simulation`, `connected`, `legacy` or `error`.
 
-`GET /api/state` includes:
+---
 
-- `simulation`: manual status, scenario ID, proposal/execution counts, `executing`, tariff, totals;
-- `summary`: aggregate kW and kWh totals;
-- `households`: meters, roles, token balances, quotas, capacity;
-- `chart`: one point per completed simulation run;
-- `proposedMatches`: proposal cards with status, error and hash;
-- `recentTransactions`: latest four records;
-- `blockchain`: mode, network, chain ID, addresses, explorer URL and status message.
+## Tests and verification
 
-`GET /api/transactions` includes `transactions`, `total`, `blockchain` and `tariff`.
+Local checks that do not send transactions:
 
-POST responses include `ok`, `status`, per-match results and a fresh `state`, so the UI can refresh immediately.
+```bash
+npm test
+node --check server.mjs
+node --check server/blockchain.js
+node --check server/household-wallets.js
+node --check server/simulation.js
+npx --yes solc@0.8.26 --abi --bin -o .contract-build contracts/SolarChainEnergy.sol
+npm run build
+```
+
+`npm test` uses `node:test` and covers:
+
+- ABI: buyer-authorized `buyEnergy`, wallet registration, event shape, accounting constants;
+- four independent signers, dynamic seller selection, duplicate/mismatched/missing keys, on-chain registration validation, per-wallet nonces, gas readiness;
+- matching caps, quota, minimum, tariff floor and duplicate-prevention accounting;
+- manual vs automatic eligibility, current vs legacy history, actual sender/recipient/value, and exclusion of pending/failed rows from totals.
+
+The tests use random ephemeral wallets and a fake provider. They never contact Sepolia or submit a transaction.
 
 ---
 
 ## Project structure
 
 ```text
-server.mjs                    Custom Node HTTP server + Next.js handler
+server.mjs                    Custom Node server + Next.js handler
 server/config.js              .env loading and typed configuration
-server/api.js                 GET / POST API routes
-server/simulation.js          Manual engine, execution, history assembly, friendly errors
+server/api.js                 API routes
+server/simulation.js          Scenarios, execution, accounting and history assembly
 server/matching.js            Greedy surplus/deficit allocator
-server/households.js          Four household definitions
-server/blockchain.js          ethers v6 contract adapter, gas estimation, nonce handling
+server/households.js          Public household definitions and wallet metadata
+server/household-wallets.js   Four signers, validation, nonces and gas checks
+server/blockchain.js          Contract adapter, seller signing, receipt/event verification
 contracts/SolarChainEnergy.sol
 contracts/SolarChainEnergy.abi.json
+tests/                        node:test suite (no network)
 app/(dashboard)/              Overview, Households, Exchanges, History
-app/components.css             Shared component styles
-app/pages.css                 Page-specific styles
-components/                   Cards, banners, exchange workspace, status pills, chart
+components/                   Cards, banners, workspace, status pills, chart
 lib/                          Formatting and polling helpers
 .env.example                  Configuration template
-simulated-ledger.json         Local simulated records (generated, Git-ignored)
 ```
 
 ---
 
-## Deploying and connecting a contract
+## Current deployment status
 
-1. In Remix, create `SolarChainEnergy.sol` from `contracts/` and compile with Solidity `0.8.26` (optimization enabled).
-2. Deploy from the account that will operate the dashboard. That account becomes the contract `owner`.
-3. Copy the deployed address and the deployment block number.
-4. Create `.env`:
+The active Sepolia deployment used in the latest verified exchange is:
 
-   ```dotenv
-   RPC_URL=https://your-sepolia-rpc.example
-   CONTRACT_ADDRESS=0xYourDeployedContract
-   OPERATOR_PRIVATE_KEY=0xYourDeployerPrivateKey
-   EXPLORER_URL=https://sepolia.etherscan.io
-   CHAIN_FROM_BLOCK=<deployment block>
-   ```
+| Item | Status |
+| --- | --- |
+| Network | Ethereum Sepolia (`11155111`) |
+| Active contract | `0xF581117B94704848944310b40791D20775E3f041` |
+| Deployment block | `12259938` |
+| Buyer-paid function | `buyEnergy()` |
+| Verified exchange | One successful buyer-paid exchange has been observed on Sepolia |
+| Verified transaction block | `12260546` |
 
-5. Restart `npm run dev` or `npm run start`.
-6. Confirm the sidebar shows **Ethereum connected**, the correct network and the shortened contract address.
-
-The dashboard does **not** require MetaMask or any browser wallet. The operator key is used only by the backend process to sign approved executions.
+The confirmed transaction demonstrates the buyer → contract → seller payment path. Do not infer that every dashboard validation or every future exchange is verified solely from this one transaction. Confirm each exchange independently from its receipt, logs and transfers.
 
 ---
 
-## Verification
+## Security notes
 
-Useful checks that do **not** send transactions:
-
-```bash
-node --check server.mjs
-node --check server/blockchain.js
-node --check server/simulation.js
-npm run build
-
-curl -s http://127.0.0.1:3000/api/state
-curl -s http://127.0.0.1:3000/api/transactions
-```
-
-A healthy connected startup reports:
-
-```text
-mode=connected
-connected=true
-network=sepolia
-chainId=11155111
-lastError=null
-```
-
-`npm run build` was verified successfully for this version, and the running server was restarted after the gas-estimation fix. The last read-only chain check confirmed the operator matches the owner, four households with balances `36` / quotas `72`, tariff `18`, and `transferCount = 0` — no successful transfer had occurred during the fix verification.
-
-To test a real transfer, use the dashboard's manual **Execute** controls intentionally. This README and the automated checks never submit one.
+- Never reuse the exposed operator key `0x6B3a…f0aF`. It has been removed from the local `.env` and must never become a household signer.
+- Never commit `.env` or paste private keys into chats, issues, logs, screenshots or source files. Use testnet-only wallets.
+- Keep the admin key separate from the four household keys. The admin registers wallets and sets the tariff but cannot sign energy transfers.
+- The UI/API expose public addresses and balances only.
+- If a key is suspected exposed, replace that household wallet on-chain and generate a new key. Do not reuse the old address.
+- The legacy contract remains owned by the exposed address and is intentionally read-only in this app. Do not use it for new work.
 
 ---
 
@@ -371,30 +396,22 @@ To test a real transfer, use the dashboard's manual **Execute** controls intenti
 
 | Symptom | Likely cause | What to do |
 | --- | --- | --- |
-| Dashboard shows *Simulation mode* although initialization succeeded | A stale server started before `.env` was corrected is still holding port 3000 | Stop the old process tree, then start the project again from this directory and check startup output. |
-| `transaction execution reverted` | Historically caused by the hardcoded 150,000 gas limit | This version estimates gas and adds 20%. Confirm you are running the restarted server. Raw error details are in the server log; the card shows a plain-language message. |
-| Retry button disabled | The transaction already reached the network or was already recorded | Do not force another execution. Run a new simulation if the card says so. |
-| SIM records disappeared | Old server without the persisted ledger, or `simulated-ledger.json` deleted | Keep `simulated-ledger.json` in the project root; it is generated and Git-ignored. Connected mode now merges it with on-chain records. |
-| `EADDRINUSE` on start | Another server owns the port | Stop it first; only one server should bind port 3000. |
-| 404s after switching dev/prod builds | Mixed `.next` and `.next-dev` caches | Use `npm run dev` for development and `npm run build` + `npm run start` for production; delete the stale cache directory if necessary. |
-| *Blockchain unavailable* banner | RPC/contract check failed or configuration incomplete | Verify `.env`, RPC reachability and that the operator key belongs to the contract owner. Executions fall back to labelled Simulated records. |
-
----
-
-## Security notes
-
-- `.env` is Git-ignored. Never commit it and never paste `OPERATOR_PRIVATE_KEY` into issues, chats, logs or screenshots.
-- Use a disposable testnet account. Do not put a mainnet private key in `.env`.
-- The dashboard UI never displays the private key; it only shows the derived operator address.
-- The operator must be the contract owner. Startup refuses to report connected mode otherwise.
-- No automatic execution path exists. A transaction is submitted only by an explicit Execute click.
+| `legacy contract read-only` | `CONTRACT_ADDRESS` is the old deployment | Deploy the new contract, register wallets, update `CONTRACT_ADDRESS` and `CHAIN_FROM_BLOCK`. |
+| `Household wallet configuration is invalid` | Missing/duplicate/mismatched key | Check all four `HOUSEHOLD_n_PRIVATE_KEY` / `HOUSEHOLD_n_ADDRESS` pairs. No operator fallback exists. |
+| `On-chain household wallet validation failed` | Contract registration differs from `.env` | Call `registerHouseholdWallet` from the admin, or correct the key/address. |
+| `does not have enough SepoliaETH for gas` | Seller wallet unfunded | Fund that buyer's wallet; gas is paid by the seller. |
+| `Sender mismatch` in history | Transaction `From` differs from the registered seller wallet | Investigate; do not treat the row as a buyer-authorized transfer. |
+| Automatic mode does nothing | Chain is legacy/simulation/error | Connect the household-wallet contract first. |
+| `EADDRINUSE` | Another server owns port 3000 | Stop it first. |
+| 404s after switching dev/prod | Mixed Next.js caches | Use `npm run dev` or `npm run build && npm run start`; clear stale cache if needed. |
 
 ---
 
 ## Limitations
 
-- Scenario proposals and execution status reset on restart; only simulated records and on-chain events persist.
+- Scenario proposals and execution status reset on restart; simulated rows and on-chain events persist.
 - Costs are billing estimates, not payments.
+- Automatic mode is one pass per simulation request, not a background scheduler.
 - The app is desktop-first with a responsive mobile layout.
-- The chart keeps one point per simulation run, capped at 48 points.
-- No wallet, payments, tokens with monetary value, governance, AI or IoT features are included by design.
+- New-contract deployment, wallet registration and Sepolia transfers require explicit manual authorization.
+- No ERC-20, monetary token, governance, AI or IoT features are included.

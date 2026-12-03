@@ -14,6 +14,18 @@ process.env.NODE_ENV = isProduction ? 'production' : 'development';
 
 const config = getConfig();
 
+const APP_PREPARE_TIMEOUT_MS = 120000;
+const BLOCKCHAIN_INIT_TIMEOUT_MS = 90000;
+
+function withStartupTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 const { default: next } = await import('next');
 
 // next.config.mjs selects `.next-dev` in development and `.next` in
@@ -23,11 +35,32 @@ const { default: next } = await import('next');
 const app = next({ dev: !isProduction, dir: process.cwd() });
 const handle = app.getRequestHandler();
 
-await app.prepare();
+console.log('[startup] preparing Next.js...');
+try {
+  await withStartupTimeout(
+    app.prepare(),
+    APP_PREPARE_TIMEOUT_MS,
+    `Next.js did not finish preparing within ${APP_PREPARE_TIMEOUT_MS / 1000}s.`,
+  );
+} catch (error) {
+  console.error(`[server] startup failed: ${error.message}`);
+  process.exit(1);
+}
 
 const blockchain = createBlockchainService(config);
 const engine = createSimulationEngine({ config, blockchain });
-await engine.init();
+
+console.log('[startup] initializing blockchain connection...');
+try {
+  await withStartupTimeout(
+    engine.init(),
+    BLOCKCHAIN_INIT_TIMEOUT_MS,
+    `Blockchain initialization did not finish within ${BLOCKCHAIN_INIT_TIMEOUT_MS / 1000}s.`,
+  );
+} catch (error) {
+  console.error(`[server] startup failed: ${error.message}`);
+  process.exit(1);
+}
 
 const handleApi = createApiHandler(engine);
 
@@ -86,15 +119,21 @@ server.listen(config.port, () => {
   const mode =
     status.mode === 'connected'
       ? `blockchain connected · ${status.network} · ${status.contractAddress}`
-      : status.mode === 'error'
-        ? `blockchain error · ${status.lastError} (local ledger fallback)`
-        : 'simulation mode (no contract configured)';
+      : status.mode === 'legacy'
+        ? `legacy contract read-only · ${status.contractAddress} (deploy the household-wallet contract)`
+        : status.mode === 'error'
+          ? `blockchain unavailable · ${status.title || 'error'} · ${status.lastError} · execution disabled (no local-ledger fallback)`
+          : 'simulation mode (no contract configured)';
+  const workflow =
+    engine.executionMode === 'automatic'
+      ? 'automatic · Run simulation → each buyer wallet signs and pays the seller'
+      : 'manual · Run simulation → each buyer wallet signs and pays the seller';
 
   console.log('');
   console.log('  SolarChain · P2P solar energy microgrid');
   console.log(`  Local:    http://localhost:${config.port}`);
   console.log(`  Mode:     ${mode}`);
-  console.log('  Workflow: manual · Run simulation → Execute exchanges');
+  console.log(`  Workflow: ${workflow}`);
   console.log('');
 });
 

@@ -18,10 +18,13 @@ import { useLive } from '@/components/live-provider';
 import { EmptyState } from '@/components/empty-state';
 import { StatusPill } from '@/components/status-pill';
 import {
+  executionModeLabel,
   formatCost,
+  formatEth,
   formatKwh,
   formatKw,
   formatTime,
+  shortAddress,
   shortHash,
   workflowStatusLabel,
 } from '@/lib/format';
@@ -92,11 +95,15 @@ const WORKFLOW_STEPS = ['Simulation', 'Review', 'Execute', 'Results'];
 
 function modeLabel(blockchain) {
   if (blockchain?.mode === 'connected') {
-    return `On-chain · ${blockchain.network || 'Ethereum'}`;
+    return `On-chain · ${blockchain.network || 'Ethereum'} · buyer pays`;
+  }
+
+  if (blockchain?.mode === 'legacy') {
+    return 'Legacy contract · read-only';
   }
 
   if (blockchain?.mode === 'error') {
-    return 'Local ledger · chain unavailable';
+    return 'On-chain unavailable · execution blocked';
   }
 
   return 'Simulation ledger · not on-chain';
@@ -109,11 +116,22 @@ function isRetryable(match) {
   );
 }
 
-function ProposalRow({ match, busy, action, explorerUrl, onExecute }) {
+function ProposalRow({
+  match,
+  busy,
+  action,
+  explorerUrl,
+  onExecute,
+  sellerWallet,
+  buyerWallet,
+  readOnly,
+  executionBlocked,
+  chainConnected,
+}) {
   const meta = MATCH_STATUS[match.status] || MATCH_STATUS.proposed;
   const StatusIcon = meta.Icon;
   const isBusyMatch = action === `match:${match.id}` || match.status === 'processing';
-  const canExecute = !busy && isRetryable(match);
+  const canExecute = !busy && !readOnly && !executionBlocked && isRetryable(match);
   const explorerLink =
     explorerUrl && match.txHash ? `${explorerUrl}/tx/${match.txHash}` : null;
 
@@ -128,6 +146,11 @@ function ProposalRow({ match, busy, action, explorerUrl, onExecute }) {
             <span className="party-copy">
               <strong>{compactName(match.sellerName)}</strong>
               <small>{match.sellerId} · Seller</small>
+              <small className="proposal-wallet" title={sellerWallet || undefined}>
+                {sellerWallet
+                  ? `${shortAddress(sellerWallet, 6, 4)} · receives ETH`
+                  : 'Seller wallet unavailable'}
+              </small>
             </span>
           </span>
 
@@ -142,6 +165,11 @@ function ProposalRow({ match, busy, action, explorerUrl, onExecute }) {
             <span className="party-copy">
               <strong>{compactName(match.buyerName)}</strong>
               <small>{match.buyerId} · Buyer</small>
+              <small className="proposal-wallet" title={buyerWallet || undefined}>
+                {buyerWallet
+                  ? `${shortAddress(buyerWallet, 6, 4)} · pays + signs`
+                  : 'No buyer wallet'}
+              </small>
             </span>
           </span>
         </div>
@@ -154,9 +182,19 @@ function ProposalRow({ match, busy, action, explorerUrl, onExecute }) {
           <div className="proposal-fact">
             <span>
               <Wallet />
-              Est. cost
+              Billing
             </span>
             <strong>{formatCost(match.estimatedCostEur)}</strong>
+          </div>
+          <div className="proposal-fact">
+            <span>ETH payment</span>
+            <strong>
+              {match.payment
+                ? formatEth(match.payment.priceEth, 6)
+                : chainConnected
+                  ? 'Quote at execution'
+                  : 'No ETH (simulated)'}
+            </strong>
           </div>
         </div>
       </div>
@@ -183,11 +221,15 @@ function ProposalRow({ match, busy, action, explorerUrl, onExecute }) {
             disabled={!canExecute}
           >
             {isBusyMatch ? <Loader2 className="spin" /> : null}
-            {isBusyMatch
-              ? 'Executing…'
-              : match.status === 'failed'
-                ? 'Retry exchange'
-                : 'Execute exchange'}
+            {readOnly
+              ? 'Legacy read-only'
+              : executionBlocked
+                ? 'Execution blocked'
+                : isBusyMatch
+                  ? 'Executing…'
+                  : match.status === 'failed'
+                    ? 'Retry exchange'
+                    : 'Execute exchange'}
           </button>
         )}
       </div>
@@ -205,10 +247,16 @@ function ProposalRow({ match, busy, action, explorerUrl, onExecute }) {
               ) : (
                 <code title={match.txHash}>{shortHash(match.txHash)}</code>
               )}
+              {match.transaction?.priceEth != null ? (
+                <span>
+                  Buyer paid {formatEth(match.transaction.priceEth, 6)} to the
+                  seller wallet
+                </span>
+              ) : null}
             </>
           ) : (
             <span>
-              Simulated record · no blockchain hash
+              Simulated record · no blockchain hash · no ETH payment
               {match.executedAt ? ` · ${formatTime(match.executedAt)}` : ''}
             </span>
           )}
@@ -235,12 +283,18 @@ export function ExchangeWorkspace() {
   const hasScenario = Boolean(simulation?.scenarioId);
   const serverBusy = Boolean(simulation?.executing);
   const busy = action != null || serverBusy;
+  const executionMode = simulation?.executionMode ?? 'manual';
+  const readOnly = blockchain?.mode === 'legacy';
+  const executionBlocked = blockchain?.mode === 'error';
+  const automaticReady =
+    executionMode === 'automatic' && blockchain?.mode === 'connected';
 
   const stepIndex = STEP_BY_STATUS[simulation?.workflowStatus] ?? 0;
   const pendingCount = simulation?.pendingMatchCount ?? 0;
   const executedCount = simulation?.executedMatchCount ?? 0;
   const failedCount = simulation?.failedMatchCount ?? 0;
-  const canExecuteAll = hasScenario && pendingCount > 0 && !busy;
+  const canExecuteAll =
+    hasScenario && pendingCount > 0 && !busy && !readOnly && !executionBlocked;
 
   const sellers = households.filter((household) => household.surplusKw > 0.05);
   const buyers = households.filter((household) => household.deficitKw > 0.05);
@@ -260,12 +314,37 @@ export function ExchangeWorkspace() {
     setAction(null);
   }
 
+  async function changeMode(mode) {
+    if (busy || mode === executionMode || !begin(`mode:${mode}`)) return;
+
+    try {
+      await postJson('/api/execution-mode', { mode });
+      setSummary(null);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      await refresh();
+      finish();
+    }
+  }
+
   async function runSimulation() {
     if (busy || !begin('simulate')) return;
 
     try {
-      await postJson('/api/simulate');
-      setSummary(null);
+      const result = await postJson('/api/simulate');
+      const auto = result.autoExecution;
+
+      if (auto) {
+        setSummary({
+          executed: auto.executed ?? 0,
+          failed: auto.failed ?? 0,
+          error: auto.error ?? null,
+        });
+        if (auto.error) setError(auto.error);
+      } else {
+        setSummary(null);
+      }
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -313,11 +392,15 @@ export function ExchangeWorkspace() {
 
   return (
     <>
-      <section className="exchange-workflow" aria-label="Manual workflow">
+      <section className="exchange-workflow" aria-label={`${executionModeLabel(executionMode)} workflow`}>
         <div className="workflow-heading">
           <div>
-            <p className="eyebrow">Manual workflow</p>
-            <h2>Run a scenario, then execute with confidence</h2>
+            <p className="eyebrow">{executionModeLabel(executionMode)} workflow</p>
+            <h2>
+              {automaticReady
+                ? 'Simulate, pay from the buyer wallet, and confirm'
+                : 'Run a scenario, then settle each exchange'}
+            </h2>
             <p className="workflow-detail">
               {hasScenario
                 ? `${simulation.scenarioId} · ${workflowStatusLabel(simulation.workflowStatus)}${simulation.lastRunAt ? ` · ${formatTime(simulation.lastRunAt)}` : ''}`
@@ -332,8 +415,45 @@ export function ExchangeWorkspace() {
             disabled={busy}
           >
             {action === 'simulate' ? <Loader2 className="spin" /> : <Play />}
-            {action === 'simulate' ? 'Running simulation…' : 'Run simulation'}
+            {action === 'simulate'
+              ? 'Running simulation…'
+              : automaticReady
+                ? 'Run simulation & execute'
+                : 'Run simulation'}
           </button>
+        </div>
+
+        <div className="execution-mode-control">
+          <div>
+            <span className="execution-mode-label">Execution mode</span>
+            <span className="execution-mode-note">
+              {automaticReady
+                ? 'Valid proposals execute immediately; each buyer wallet signs, pays the seller and covers gas.'
+                : executionMode === 'automatic'
+                  ? 'Automatic execution needs the buyer-paid household-wallet contract to be connected.'
+                  : 'Review each proposal, then let the buyer wallet pay the seller manually.'}
+            </span>
+          </div>
+          <div className="segmented-control" role="group" aria-label="Execution mode">
+            <button
+              type="button"
+              className={executionMode === 'automatic' ? 'is-active' : ''}
+              onClick={() => changeMode('automatic')}
+              disabled={busy}
+              aria-pressed={executionMode === 'automatic'}
+            >
+              Automatic
+            </button>
+            <button
+              type="button"
+              className={executionMode === 'manual' ? 'is-active' : ''}
+              onClick={() => changeMode('manual')}
+              disabled={busy}
+              aria-pressed={executionMode === 'manual'}
+            >
+              Manual
+            </button>
+          </div>
         </div>
 
         <ol className="workflow-steps" aria-label="Workflow progress">
@@ -356,7 +476,9 @@ export function ExchangeWorkspace() {
           <span className="workflow-meta">
             {hasScenario
               ? `${proposedMatches.length} proposal${proposedMatches.length === 1 ? '' : 's'} · ${executedCount} executed${failedCount ? ` · ${failedCount} failed` : ''}`
-              : 'One scenario per click · nothing executes automatically'}
+              : automaticReady
+                ? 'One scenario per click · buyer wallets pay valid proposals automatically'
+                : 'One scenario per click · nothing executes automatically'}
           </span>
         </div>
 
@@ -450,6 +572,17 @@ export function ExchangeWorkspace() {
                 action={action}
                 explorerUrl={blockchain?.explorerUrl}
                 onExecute={executeMatch}
+                readOnly={readOnly}
+                executionBlocked={executionBlocked}
+                chainConnected={blockchain?.mode === 'connected'}
+                sellerWallet={
+                  households.find((household) => household.id === match.sellerId)
+                    ?.walletAddress
+                }
+                buyerWallet={
+                  households.find((household) => household.id === match.buyerId)
+                    ?.walletAddress
+                }
               />
             ))}
           </div>
@@ -473,7 +606,10 @@ export function ExchangeWorkspace() {
         <div className="proposal-footer">
           <div>
             <strong>Execute the rest together</strong>
-            <span>Each transfer rechecks balances and quota before submission.</span>
+            <span>
+              Each buyer wallet rechecks ETH funds, energy balance and quota
+              before signing.
+            </span>
           </div>
           <button
             type="button"
@@ -482,9 +618,13 @@ export function ExchangeWorkspace() {
             disabled={!canExecuteAll}
           >
             {action === 'all' ? <Loader2 className="spin" /> : null}
-            {action === 'all'
-              ? 'Executing remaining…'
-              : 'Execute all remaining exchanges'}
+            {readOnly
+              ? 'Legacy contract read-only'
+              : executionBlocked
+                ? 'Execution blocked'
+                : action === 'all'
+                  ? 'Executing remaining…'
+                  : 'Execute all remaining exchanges'}
           </button>
         </div>
       </section>
@@ -526,6 +666,11 @@ export function ExchangeWorkspace() {
                 </div>
                 <div className="recent-value">
                   <strong>{formatKwh(transaction.energyKwh)} kWh</strong>
+                  {transaction.priceEth ? (
+                    <small>
+                      {formatEth(transaction.priceEth, 6)} → seller
+                    </small>
+                  ) : null}
                   <StatusPill status={transaction.status} />
                 </div>
               </div>

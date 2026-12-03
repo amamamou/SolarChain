@@ -84,19 +84,28 @@ function networkPresentation(blockchain, error, loading) {
     };
   }
 
+  if (blockchain?.mode === 'legacy') {
+    return {
+      dot: 'is-idle',
+      label: 'Legacy contract read-only',
+      detail: 'Deploy the household-wallet contract',
+      mobile: 'Legacy',
+    };
+  }
+
   if (blockchain?.mode === 'error') {
     return {
       dot: 'is-error',
-      label: 'Blockchain unavailable',
-      detail: 'Manual executions use local ledger',
-      mobile: 'Local ledger',
+      label: blockchain.title || 'Blockchain unavailable',
+      detail: 'Execution blocked · no local fallback',
+      mobile: 'Blocked',
     };
   }
 
   return {
     dot: 'is-idle',
     label: 'Simulation mode',
-    detail: 'Local ledger · not on-chain',
+    detail: 'Local simulation · not on-chain',
     mobile: 'Simulation',
   };
 }

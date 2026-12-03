@@ -2,7 +2,7 @@ import Link from 'next/link';
 import { EmptyState } from '@/components/empty-state';
 import { IconArrowRight, IconExchange } from '@/components/icons';
 import { StatusPill } from '@/components/status-pill';
-import { formatKwh, formatTime } from '@/lib/format';
+import { formatEth, formatKwh, formatTime } from '@/lib/format';
 
 function compactName(name) {
   return name.replace(/\s+House$/i, '');
@@ -42,6 +42,14 @@ export function RecentExchanges({ transactions }) {
                   </span>
                   <span className="sep">·</span>
                   <span>{formatTime(transaction.timestamp)}</span>
+                  {transaction.priceEth ? (
+                    <>
+                      <span className="sep">·</span>
+                      <span>
+                        buyer paid {formatEth(transaction.priceEth, 6)}
+                      </span>
+                    </>
+                  ) : null}
                 </div>
               </div>
               <div className="exchange-side">

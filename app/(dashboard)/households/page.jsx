@@ -15,7 +15,7 @@ export default function HouseholdsPage() {
   const header = (
     <PageHeader
       title="Households"
-      description="Four virtual smart meters sharing one local solar microgrid, with on-demand power scenarios and energy-token balances that change only after execution."
+      description="Four virtual smart meters sharing one local solar microgrid, each with its own Ethereum signing wallet. Production and consumption come from manual simulations; token balances change only after a confirmed execution."
     />
   );
 
@@ -46,12 +46,22 @@ export default function HouseholdsPage() {
       {header}
       <StaleNotice error={error} />
 
-      {blockchain.mode === 'error' ? (
+      {blockchain.mode === 'legacy' ? (
         <div className="inline-notice" style={{ marginBottom: 16 }} role="status">
           <IconAlert />
           <span>
-            Blockchain balances are unavailable. Manual executions fall back to
-            the local ledger and are labelled Simulated.
+            The configured contract is the legacy owner-only deployment.
+            Balances and history are readable, but new transfers need the
+            buyer-paid household-wallet contract and four registered wallets.
+          </span>
+        </div>
+      ) : blockchain.mode === 'error' ? (
+        <div className="inline-notice" style={{ marginBottom: 16 }} role="status">
+          <IconAlert />
+          <span>
+            {blockchain.title || 'Blockchain unavailable'}:{' '}
+            {blockchain.reason || blockchain.lastError}. Execution is blocked and
+            no local-ledger fallback is used.
           </span>
         </div>
       ) : null}

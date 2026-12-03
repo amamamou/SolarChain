@@ -5,6 +5,8 @@ const variantByStatus = {
   confirmed: 'confirmed',
   simulated: 'simulated',
   queued: 'queued',
+  pending: 'processing',
+  unverified: 'error',
   proposed: 'proposed',
   processing: 'processing',
   executed: 'executed',

@@ -62,6 +62,23 @@ export function createApiHandler(engine) {
 
       if (pathname === '/api/simulate') {
         const result = engine.runSimulation();
+        let autoExecution = null;
+
+        if (result.ok && result.autoExecutionEligible && engine.canAutoExecute()) {
+          autoExecution = await engine.executeExchanges();
+        }
+
+        sendJson(res, statusCodeFor(result), {
+          ...result,
+          autoExecution,
+          state: engine.getState(),
+        });
+        return true;
+      }
+
+      if (pathname === '/api/execution-mode') {
+        const body = await readJsonBody(req);
+        const result = engine.setExecutionMode(body.mode ?? body.executionMode);
         sendJson(res, statusCodeFor(result), {
           ...result,
           state: engine.getState(),

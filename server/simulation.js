@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { HOUSEHOLD_DEFINITIONS } from './households.js';
 import { buildMatches } from './matching.js';
+import { eurPerEthToScaled, quotePayment } from './payments.js';
 import { formatKwh } from '../lib/format.js';
 
 const CHART_MAX_POINTS = 48;
@@ -41,6 +42,20 @@ function errorMessage(error) {
 function friendlyTransferError(error) {
   const raw = errorMessage(error);
   const text = raw.toLowerCase();
+
+  if (
+    text.includes('does not have enough sepoliaeth') ||
+    text.includes('eur/eth rate moved') ||
+    text.includes('no signing wallet is configured') ||
+    text.includes('not registered on-chain') ||
+    text.includes('blockchain is not connected') ||
+    text.includes('outstanding transaction') ||
+    text.includes('unresolved signed transaction') ||
+    text.includes('already has a signed submission') ||
+    text.includes('cannot be submitted again')
+  ) {
+    return raw;
+  }
 
   if (
     text.includes('execution reverted') ||
@@ -124,12 +139,20 @@ export class SimulationEngine {
     this.proposedMatches = [];
     this.executedScenarioId = null;
     this.executing = false;
+    this.confirmations = new Map();
+    // One durable lock per scenario:match. It is released only for failures
+    // that happened before anything was signed. A submitted or ambiguous
+    // exchange can never be signed a second time.
+    this.submissionLocks = new Map();
     this.executionStatus = 'idle';
     this.executionSummary = null;
+    this.executionMode =
+      config.executionMode === 'automatic' ? 'automatic' : 'manual';
     this.workflowStatus = 'ready';
     this.lastError = null;
     this.lastRunAt = null;
     this.lastExecutionAt = null;
+    this.failureSeq = 0;
     this.startedAt = new Date().toISOString();
     this.updatedAt = this.startedAt;
   }
@@ -166,26 +189,96 @@ export class SimulationEngine {
   async init() {
     await this.blockchain.init();
     const status = this.blockchain.getStatus();
+    const chainHistory = this.blockchain.getHistory();
+    const chainHouseholds = this.blockchain.getHouseholds();
 
-    if (status.mode === 'connected') {
-      this.applyChainHouseholds(this.blockchain.getHouseholds());
+    if (
+      status.mode === 'connected' ||
+      status.mode === 'legacy' ||
+      chainHistory.length > 0 ||
+      chainHouseholds.length > 0
+    ) {
+      this.applyChainHouseholds(chainHouseholds);
       const chainTariff = this.blockchain.getTariffEurPerKwh();
       if (chainTariff != null) this.tariffEurPerKwh = chainTariff;
 
       const simulated = this.transactions.filter(
         (transaction) => transaction.status === 'simulated',
       );
-      const onChain = this.blockchain.history.map((event) =>
-        this.chainTransaction(event),
-      );
+      const onChain = chainHistory.map((event) => this.chainTransaction(event));
       this.transactions = [...simulated, ...onChain];
       this.recomputeTotals();
       this.persistSimulatedTransactions();
     }
 
-    // A configured-but-unavailable chain also falls back to the local ledger;
-    // those records are explicitly labelled `Simulated`.
+    // A configured-but-unavailable chain must never show invented ledger
+    // balances. Simulation mode (`configured === false`) keeps its local
+    // starting balances; error mode displays "unavailable" instead.
+    if (status.mode === 'error') {
+      for (const household of this.households) {
+        if (chainHouseholds.length === 0) {
+          household.tokenBalanceKwh = null;
+          household.quotaKwh = null;
+        }
+      }
+    }
+
     this.updatedAt = new Date().toISOString();
+  }
+
+  setExecutionMode(mode) {
+    const normalized = String(mode || '').toLowerCase();
+    if (normalized !== 'manual' && normalized !== 'automatic') {
+      return {
+        ok: false,
+        status: 'error',
+        error: 'Execution mode must be "manual" or "automatic".',
+      };
+    }
+
+    if (this.executing) {
+      return {
+        ok: false,
+        status: 'conflict',
+        error: 'Wait for the current execution to finish before changing the mode.',
+      };
+    }
+
+    this.executionMode = normalized;
+    this.updatedAt = new Date().toISOString();
+
+    return {
+      ok: true,
+      status: 'mode-updated',
+      executionMode: this.executionMode,
+    };
+  }
+
+  canAutoExecute() {
+    return (
+      this.executionMode === 'automatic' &&
+      this.blockchain.mode === 'connected'
+    );
+  }
+
+  /**
+   * Local-ledger execution is only legitimate when no chain was configured
+   * at all. A configured chain that is unreachable, misconfigured or pointing
+   * at an outdated contract must block execution instead of silently
+   * pretending a local record is an Ethereum payment.
+   */
+  executionBlockedReason() {
+    if (this.blockchain.mode === 'legacy') {
+      return 'The configured contract is the legacy owner-only deployment and is read-only. Deploy and connect the buyer-paid household-wallet contract before executing exchanges.';
+    }
+
+    if (this.blockchain.mode === 'error') {
+      const status = this.blockchain.getStatus?.() ?? {};
+      const reason = status.reason || status.lastError || 'the blockchain check failed';
+      return `On-chain execution is unavailable. ${reason} No local-ledger transaction was created and no SepoliaETH was moved.`;
+    }
+
+    return null;
   }
 
   buildScenario(now) {
@@ -266,20 +359,38 @@ export class SimulationEngine {
       household.energyBalanceKwh = generated.energyBalanceKwh;
     }
 
+    const paymentInfo = this.blockchain.getPaymentInfo?.() ?? null;
+    const eurPerEth = paymentInfo?.eurPerEth ?? this.config.eurPerEth;
+    const eurPerEthScaled = eurPerEthToScaled(eurPerEth);
+    const tariffCentsPerKWh = Math.round(this.tariffEurPerKwh * 100);
+
     this.proposedMatches = buildMatches(this.households, {
       windowHours: this.config.windowHours,
       tariffEurPerKwh: this.tariffEurPerKwh,
       maxMatches: 3,
-    }).map((match) => ({
-      ...match,
-      status: 'proposed',
-      transaction: null,
-      txHash: null,
-      error: null,
-      executedAt: null,
-      failedAt: null,
-      retryable: true,
-    }));
+    }).map((match) => {
+      const payment =
+        this.blockchain.mode === 'connected' && eurPerEthScaled != null
+          ? quotePayment(match.energyKwh, {
+              tariffCentsPerKWh,
+              eurPerEthScaled,
+            })
+          : null;
+
+      return {
+        ...match,
+        estimatedCostEur:
+          payment != null ? payment.costCents / 100 : match.estimatedCostEur,
+        payment,
+        status: 'proposed',
+        transaction: null,
+        txHash: null,
+        error: null,
+        executedAt: null,
+        failedAt: null,
+        retryable: true,
+      };
+    });
 
     this.executedScenarioId = null;
     this.executionStatus = 'idle';
@@ -297,16 +408,23 @@ export class SimulationEngine {
       scenarioId,
       householdCount: scenarioHouseholds.length,
       proposedMatchCount: this.proposedMatches.length,
+      executionMode: this.executionMode,
+      autoExecutionEligible: this.canAutoExecute() && this.proposedMatches.length > 0,
     };
   }
 
   async executeExchanges() {
-    if (this.executing) {
+    if (this.executing || this.hasInFlightConfirmations()) {
       return {
         ok: false,
         status: 'conflict',
         error: 'An execution is already in progress.',
       };
+    }
+
+    const blocked = this.executionBlockedReason();
+    if (blocked) {
+      return { ok: false, status: 'error', error: blocked };
     }
 
     if (!this.scenario) {
@@ -356,8 +474,8 @@ export class SimulationEngine {
           transaction: result.transaction ?? null,
         });
 
-        if (result.ok) executed.push(result.transaction);
-        else failed.push({ id: match.id, error: result.error });
+        if (result.ok && !result.pending) executed.push(result.transaction);
+        else if (!result.pending) failed.push({ id: match.id, error: result.error });
       }
 
       this.lastExecutionAt = new Date().toISOString();
@@ -415,12 +533,17 @@ export class SimulationEngine {
   }
 
   async executeMatch(matchId) {
-    if (this.executing) {
+    if (this.executing || this.hasInFlightConfirmations()) {
       return {
         ok: false,
         status: 'conflict',
         error: 'An execution is already in progress.',
       };
+    }
+
+    const blocked = this.executionBlockedReason();
+    if (blocked) {
+      return { ok: false, status: 'error', error: blocked };
     }
 
     if (!this.scenario) {
@@ -484,11 +607,17 @@ export class SimulationEngine {
 
       return {
         ok: result.ok,
-        status: result.ok ? this.workflowStatus : 'error',
+        status: result.pending
+          ? this.workflowStatus
+          : result.ok
+            ? this.workflowStatus
+            : 'error',
         matchId: match.id,
         transaction: result.transaction ?? null,
-        executed: result.ok ? 1 : 0,
-        failed: result.ok ? 0 : 1,
+        txHash: result.txHash ?? match.txHash ?? null,
+        executed: result.ok && !result.pending ? 1 : 0,
+        failed: result.ok || result.pending ? 0 : 1,
+        pending: Boolean(result.pending),
         summary,
         error: result.error ?? null,
       };
@@ -520,6 +649,13 @@ export class SimulationEngine {
     }
   }
 
+  hasInFlightConfirmations() {
+    return (
+      this.confirmations.size > 0 ||
+      this.proposedMatches.some((match) => match.status === 'processing')
+    );
+  }
+
   findMatch(matchId) {
     const normalized = String(matchId ?? '').toUpperCase();
     return this.proposedMatches.find((match) => match.id === normalized);
@@ -527,6 +663,49 @@ export class SimulationEngine {
 
   matchKey(match) {
     return `${this.scenario.id}:${match.id}`;
+  }
+
+  acquireSubmissionLock(match) {
+    const key = this.matchKey(match);
+    const existing = this.submissionLocks.get(key);
+
+    if (existing) {
+      return {
+        ok: false,
+        key,
+        txHash: existing.txHash ?? null,
+        error:
+          existing.status === 'submitted' || existing.status === 'confirmed'
+            ? `Exchange ${match.id} has already been submitted${existing.txHash ? ` as ${existing.txHash}` : ''}. A second transaction was not signed.`
+            : existing.status === 'ambiguous'
+              ? `Exchange ${match.id} already has a signed submission${existing.txHash ? ` ${existing.txHash}` : ''} with an unresolved outcome. It cannot be submitted again; confirm or reconcile that transaction first.`
+              : `Exchange ${match.id} is already being submitted. A second transaction was not signed.`,
+      };
+    }
+
+    this.submissionLocks.set(key, {
+      key,
+      status: 'locked',
+      txHash: null,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    return { ok: true, key };
+  }
+
+  releaseSubmissionLock(key, status, txHash = null) {
+    const existing = this.submissionLocks.get(key);
+    if (!existing) return;
+
+    if (status === 'safe-failure') {
+      this.submissionLocks.delete(key);
+      return;
+    }
+
+    existing.status = status;
+    existing.txHash = txHash ?? existing.txHash;
+    existing.updatedAt = Date.now();
   }
 
   retryableMatches() {
@@ -585,6 +764,17 @@ export class SimulationEngine {
   }
 
   applyMatchResult(match, result) {
+    if (result.pending) {
+      match.status = 'processing';
+      match.transaction = null;
+      match.txHash = result.txHash ?? match.txHash ?? null;
+      match.executedAt = null;
+      match.failedAt = null;
+      match.error = result.note ?? null;
+      match.retryable = false;
+      return;
+    }
+
     if (result.ok) {
       match.status = 'executed';
       match.transaction = result.transaction ?? null;
@@ -665,10 +855,23 @@ export class SimulationEngine {
   async executeMatchCore(match) {
     const connected = this.blockchain.mode === 'connected';
     const timestamp = new Date().toISOString();
+    const submissionKey = this.matchKey(match);
+    const lock = this.acquireSubmissionLock(match);
+
+    if (!lock.ok) {
+      return {
+        ok: false,
+        status: 'conflict',
+        error: lock.error,
+        retryable: false,
+        txHash: lock.txHash,
+      };
+    }
 
     if (connected) {
       const chainReady = await this.refreshChainForValidation();
       if (!chainReady) {
+        this.releaseSubmissionLock(submissionKey, 'safe-failure');
         return {
           ok: false,
           error: 'The blockchain connection became unavailable before the transfer.',
@@ -679,15 +882,45 @@ export class SimulationEngine {
 
     const validation = this.validateMatch(match);
     if (!validation.ok) {
+      this.releaseSubmissionLock(submissionKey, 'safe-failure');
       return { ok: false, error: validation.error, retryable: true };
     }
 
     try {
       if (connected) {
-        const event = await this.blockchain.executeTransfer(match);
+        if (typeof this.blockchain.submitPurchase === 'function') {
+          const submitted = await this.blockchain.submitPurchase(match, 1, {
+            submissionKey,
+          });
+          this.releaseSubmissionLock(
+            submissionKey,
+            submitted.ambiguous ? 'ambiguous' : 'submitted',
+            submitted.txHash,
+          );
+          this.queueConfirmation(match, submitted);
+          return {
+            ok: true,
+            pending: true,
+            txHash: submitted.txHash,
+            ambiguous: Boolean(submitted.ambiguous),
+            retryable: false,
+            note:
+              submitted.note ??
+              (submitted.ambiguous
+                ? `Transaction ${submitted.txHash} was signed but its broadcast outcome is ambiguous. It was not resubmitted; confirmation is tracked in the background.`
+                : null),
+          };
+        }
+
+        const event = await this.blockchain.executePurchase(match);
         const transaction = this.chainTransaction(event);
 
         if (!this.addTransaction(transaction)) {
+          this.releaseSubmissionLock(
+            submissionKey,
+            'submitted',
+            transaction.txHash,
+          );
           return {
             ok: false,
             error: 'This exchange was already recorded. No duplicate balance change was applied.',
@@ -695,12 +928,14 @@ export class SimulationEngine {
           };
         }
 
+        this.releaseSubmissionLock(submissionKey, 'confirmed', transaction.txHash);
         await this.syncChainBalances();
         return { ok: true, transaction };
       }
 
       const transaction = this.applySimulatedMatch(match, timestamp);
       if (!transaction) {
+        this.releaseSubmissionLock(submissionKey, 'safe-failure');
         return {
           ok: false,
           error: 'The local ledger rejected the transfer after validation.',
@@ -708,15 +943,238 @@ export class SimulationEngine {
         };
       }
 
+      this.releaseSubmissionLock(submissionKey, 'safe-failure');
       return { ok: true, transaction };
     } catch (error) {
+      const ambiguous = Boolean(error?.ambiguous);
+      const submitted = Boolean(error?.submitted);
+
+      if (ambiguous) {
+        // Only a signed transaction that belongs to *this* exchange may be
+        // adopted for background confirmation. A buyer-level outstanding
+        // transaction (or another exchange's hash) must never be attached to
+        // this match.
+        const ownsSignedSubmission =
+          error?.ownSubmission === true && Boolean(error?.txHash);
+
+        if (ownsSignedSubmission) {
+          this.releaseSubmissionLock(
+            submissionKey,
+            'ambiguous',
+            error.txHash,
+          );
+
+          const buyerChainId = Number(match.buyerChainId);
+          const sellerChainId = Number(match.sellerChainId);
+          const entry =
+            this.blockchain.walletManager?.getEntry?.(buyerChainId) ?? null;
+
+          this.queueConfirmation(match, {
+            txHash: error.txHash,
+            tx: null,
+            rawTransaction: error.rawTransaction ?? null,
+            ambiguous: true,
+            expectedPriceWei: error.paymentWei
+              ? BigInt(error.paymentWei)
+              : null,
+            sellerChainId,
+            buyerChainId,
+            energyKwh: Number(match.energyKwh),
+            seller:
+              this.households.find(
+                (household) => household.chainId === sellerChainId,
+              ) ?? null,
+            buyer:
+              this.households.find(
+                (household) => household.chainId === buyerChainId,
+              ) ?? null,
+            entry,
+            submissionKey,
+            note: error.message,
+          });
+
+          return {
+            ok: true,
+            pending: true,
+            txHash: error.txHash,
+            ambiguous: true,
+            retryable: false,
+            note: `Transaction ${error.txHash} has an unresolved submission. It was not resubmitted; confirmation is tracked in the background.`,
+          };
+        }
+
+        // An outstanding transaction belongs to the buyer but not to this
+        // exchange. Nothing was signed here, so allow a later retry once the
+        // outstanding nonce clears.
+        this.releaseSubmissionLock(submissionKey, 'safe-failure');
+        return {
+          ok: false,
+          error: friendlyTransferError(error),
+          retryable: false,
+          txHash: null,
+          outstandingTxHash: error?.outstandingTxHash ?? null,
+        };
+      }
+
+      if (connected && submitted && error?.txHash) {
+        this.recordSubmittedFailure(match, error);
+        this.releaseSubmissionLock(
+          submissionKey,
+          'submitted',
+          error.txHash,
+        );
+      } else {
+        this.releaseSubmissionLock(submissionKey, 'safe-failure');
+      }
+
       return {
         ok: false,
         error: friendlyTransferError(error),
-        retryable: !error?.submitted,
+        retryable: !submitted,
         txHash: error?.txHash ?? null,
       };
     }
+  }
+
+  queueConfirmation(match, submitted) {
+    if (this.confirmations.has(match.id)) return;
+
+    const task = this.confirmSubmittedMatch(match, submitted).catch((error) => {
+      console.error(
+        `[execute] ${match.id} confirmation task failed: ${errorMessage(error)}`,
+      );
+    });
+    this.confirmations.set(match.id, task);
+  }
+
+  async confirmSubmittedMatch(match, submitted) {
+    const submissionKey = submitted.submissionKey ?? this.matchKey(match);
+
+    try {
+      const event = await this.blockchain.confirmPurchase(submitted);
+      const transaction = this.chainTransaction(event);
+
+      if (!this.addTransaction(transaction)) {
+        this.releaseSubmissionLock(
+          submissionKey,
+          'submitted',
+          submitted.txHash,
+        );
+        this.applyMatchResult(match, {
+          ok: false,
+          error:
+            'This exchange was already recorded. No duplicate balance change was applied.',
+          retryable: false,
+          txHash: submitted.txHash,
+        });
+      } else {
+        this.releaseSubmissionLock(
+          submissionKey,
+          'confirmed',
+          submitted.txHash,
+        );
+        this.applyMatchResult(match, { ok: true, transaction });
+        await this.syncChainBalances();
+      }
+    } catch (error) {
+      const stillPending = Boolean(
+        error?.pending || error?.ambiguous || submitted?.ambiguous,
+      );
+      const txHash = submitted?.txHash ?? error?.txHash ?? match.txHash ?? null;
+
+      if (stillPending) {
+        this.releaseSubmissionLock(submissionKey, 'ambiguous', txHash);
+        this.applyMatchResult(match, {
+          pending: true,
+          txHash,
+          note: `Transaction ${txHash} was signed but has not confirmed yet. It may still be mined; it was NOT resubmitted. Verify the hash on Etherscan.`,
+        });
+      } else {
+        if (error?.submitted && error?.txHash) {
+          this.recordSubmittedFailure(match, error);
+          this.releaseSubmissionLock(submissionKey, 'submitted', error.txHash);
+        } else {
+          this.releaseSubmissionLock(submissionKey, 'safe-failure');
+        }
+
+        this.applyMatchResult(match, {
+          ok: false,
+          error: friendlyTransferError(error),
+          retryable: !error?.submitted,
+          txHash,
+        });
+      }
+
+      console.error(
+        `[execute] ${match.id} confirmation ${stillPending ? 'still pending' : 'failed'}: ${errorMessage(error)}`,
+      );
+    } finally {
+      this.confirmations.delete(match.id);
+      this.recomputeTotals();
+      this.finalizeExecution();
+      this.updatedAt = new Date().toISOString();
+    }
+  }
+
+  recordSubmittedFailure(match, error) {
+    const seller = this.households.find(
+      (household) => household.id === match.sellerId,
+    );
+    const buyer = this.households.find(
+      (household) => household.id === match.buyerId,
+    );
+
+    this.failureSeq += 1;
+    const pending = Boolean(error.pending);
+    const unverified = !pending && Boolean(error.unverified);
+    const status = pending ? 'pending' : unverified ? 'unverified' : 'failed';
+    const transaction = {
+      id: `${pending ? 'PENDING' : unverified ? 'UNVERIFIED' : 'FAILED'}-${padId(this.failureSeq)}`,
+      transferId: null,
+      executionKey: this.matchKey(match),
+      sellerId: match.sellerId,
+      sellerName: match.sellerName,
+      buyerId: match.buyerId,
+      buyerName: match.buyerName,
+      energyKwh: match.energyKwh,
+      costEur: billingCostEur(match.energyKwh, this.tariffEurPerKwh),
+      timestamp: new Date().toISOString(),
+      txHash: error.txHash,
+      blockNumber: error.blockNumber ?? null,
+      status,
+      error: friendlyTransferError(error),
+      deployment: 'current',
+      authorization: 'buyer-wallet',
+      sellerWallet: seller?.walletAddress ?? error.sellerWallet ?? null,
+      buyerWallet: buyer?.walletAddress ?? error.buyerWallet ?? null,
+      payerWallet: error.payerWallet ?? buyer?.walletAddress ?? null,
+      recipientWallet:
+        error.recipientWallet ?? seller?.walletAddress ?? null,
+      fromAddress: error.fromAddress ?? null,
+      toAddress: error.toAddress ?? this.blockchain.contractAddress ?? null,
+      contractAddress: this.blockchain.contractAddress ?? null,
+      valueWei: error.paymentWei ?? error.valueWei ?? '0',
+      paymentWei: error.paymentWei ?? error.valueWei ?? '0',
+      priceEth: error.priceEth ?? null,
+      eurPerEth: error.eurPerEth ?? null,
+      gasPaidBy: 'buyer',
+      senderMatchesBuyer: Boolean(error.senderMatchesBuyer),
+      senderMatchesSeller: Boolean(error.senderMatchesSeller),
+      paymentRecipientMatchesSeller: Boolean(
+        error.paymentRecipientMatchesSeller,
+      ),
+      receiptStatus: error.receiptStatus ?? null,
+      verificationStatus: error.verificationStatus ?? null,
+      verificationErrors: error.verificationErrors ?? null,
+      verifiedAt: error.verifiedAt ?? null,
+    };
+
+    if (this.addTransaction(transaction)) {
+      this.updatedAt = transaction.timestamp;
+      this.recomputeTotals();
+    }
+
+    return transaction;
   }
 
   pushChartPoint(timestamp) {
@@ -768,6 +1226,22 @@ export class SimulationEngine {
       txHash: null,
       blockNumber: null,
       status: 'simulated',
+      deployment: 'local',
+      authorization: 'none',
+      sellerWallet: seller.walletAddress ?? null,
+      buyerWallet: buyer.walletAddress ?? null,
+      payerWallet: null,
+      recipientWallet: null,
+      fromAddress: null,
+      toAddress: null,
+      contractAddress: null,
+      valueWei: null,
+      paymentWei: null,
+      priceEth: null,
+      eurPerEth: null,
+      gasPaidBy: null,
+      senderMatchesBuyer: false,
+      senderMatchesSeller: false,
     };
 
     if (!this.addTransaction(transaction)) return null;
@@ -796,6 +1270,14 @@ export class SimulationEngine {
       const row = rows.find((item) => item.chainId === household.chainId);
       household.tokenBalanceKwh = row ? round2(row.balanceKwh) : null;
       household.quotaKwh = row ? round2(row.quotaKwh) : null;
+      household.walletAddress = row?.walletAddress ?? null;
+      household.walletSignerAddress = row?.walletSignerAddress ?? null;
+      household.walletRegistered = row?.walletRegistered ?? false;
+      household.walletStatus = row?.walletStatus ?? null;
+      household.walletNote = row?.walletNote ?? null;
+      household.gasBalanceEth = row?.gasBalanceEth ?? null;
+      household.ethBalanceEth = row?.ethBalanceEth ?? null;
+      household.gasReady = row?.gasReady ?? null;
     }
   }
 
@@ -806,25 +1288,72 @@ export class SimulationEngine {
     const buyer = this.households.find(
       (household) => household.chainId === event.buyerChainId,
     );
+    const legacy = event.deployment === 'legacy';
+    const verificationStatus = event.verificationStatus ?? null;
+    let status = event.status ?? null;
+
+    if (!status) {
+      status =
+        verificationStatus === 'verified' || verificationStatus === 'legacy'
+          ? 'confirmed'
+          : verificationStatus === 'invalid'
+            ? 'unverified'
+            : 'pending';
+    }
+
+    // A current-contract record may only be called confirmed when the
+    // on-chain verifier approved it. Anything else stays unverified/pending.
+    if (status === 'confirmed' && !legacy && verificationStatus !== 'verified') {
+      status = 'unverified';
+    }
 
     return {
-      id: `TX-${padId(event.transferId)}`,
+      id: legacy
+        ? `LEGACY-${padId(event.transferId)}`
+        : `TX-${padId(event.transferId)}`,
       transferId: event.transferId,
+      deployment: event.deployment ?? 'current',
+      authorization:
+        event.authorization ?? (legacy ? 'operator' : 'buyer-wallet'),
       sellerId: seller?.id ?? `H-${padId(event.sellerChainId, 2)}`,
       sellerName: seller?.name ?? `Household ${event.sellerChainId}`,
       buyerId: buyer?.id ?? `H-${padId(event.buyerChainId, 2)}`,
       buyerName: buyer?.name ?? `Household ${event.buyerChainId}`,
+      sellerWallet:
+        event.sellerWallet ?? (legacy ? null : seller?.walletAddress ?? null),
+      buyerWallet:
+        event.buyerWallet ?? (legacy ? null : buyer?.walletAddress ?? null),
+      payerWallet:
+        event.payerWallet ?? (legacy ? null : buyer?.walletAddress ?? null),
+      recipientWallet:
+        event.recipientWallet ?? (legacy ? null : seller?.walletAddress ?? null),
       energyKwh: round2(event.energyKwh),
-      costEur: (() => {
-        if (!(this.tariffEurPerKwh > 0)) return null;
-        const reportedCost = round2((event.costCents ?? 0) / 100);
-        const minimumCost = billingCostEur(event.energyKwh, this.tariffEurPerKwh);
-        return Math.max(reportedCost, minimumCost ?? 0);
-      })(),
+      costEur:
+        event.costCents != null
+          ? round2(Number(event.costCents) / 100)
+          : billingCostEur(event.energyKwh, this.tariffEurPerKwh),
       timestamp: event.timestamp,
       txHash: event.txHash,
       blockNumber: event.blockNumber,
-      status: 'confirmed',
+      fromAddress: event.fromAddress ?? null,
+      toAddress: event.toAddress ?? event.contractAddress ?? null,
+      contractAddress: event.contractAddress ?? null,
+      valueWei: event.valueWei ?? null,
+      paymentWei: event.paymentWei ?? null,
+      priceEth: event.priceEth ?? null,
+      eurPerEth: event.eurPerEth ?? null,
+      gasPaidBy: event.gasPaidBy ?? (legacy ? null : 'buyer'),
+      senderMatchesBuyer: event.senderMatchesBuyer ?? false,
+      senderMatchesSeller: event.senderMatchesSeller ?? false,
+      paymentRecipientMatchesSeller: Boolean(
+        event.paymentRecipientMatchesSeller,
+      ),
+      receiptStatus: event.receiptStatus ?? null,
+      verificationStatus,
+      verificationErrors: event.verificationErrors ?? [],
+      verifiedAt: event.verifiedAt ?? null,
+      status,
+      error: event.error ?? null,
     };
   }
 
@@ -850,34 +1379,48 @@ export class SimulationEngine {
       return transactionSequence(b) - transactionSequence(a);
     });
 
+    const settled = this.transactions.filter(
+      (transaction) =>
+        transaction.status === 'confirmed' || transaction.status === 'simulated',
+    );
+
     this.totalExchangedKwh = round2(
-      this.transactions.reduce((sum, transaction) => sum + transaction.energyKwh, 0),
+      settled.reduce((sum, transaction) => sum + transaction.energyKwh, 0),
     );
 
     this.totalCostEur = round2(
-      this.transactions.reduce(
+      settled.reduce(
         (sum, transaction) => sum + (transaction.costEur ?? 0),
         0,
       ),
     );
 
-    this.lastExchangeAt = this.transactions[0]?.timestamp ?? null;
+    this.lastExchangeAt = settled[0]?.timestamp ?? null;
   }
 
   getTariffInfo() {
-    const connected = this.blockchain.mode === 'connected';
+    const connected =
+      this.blockchain.mode === 'connected' || this.blockchain.mode === 'legacy';
     const eurPerKwh = connected
       ? this.blockchain.getTariffEurPerKwh()
       : this.tariffEurPerKwh;
 
     const source = connected
-      ? 'contract'
+      ? this.blockchain.mode === 'legacy'
+        ? 'legacy-contract'
+        : 'contract'
       : this.blockchain.configured
         ? 'unavailable'
         : 'simulation';
 
+    const eurPerEth =
+      connected || this.blockchain.mode === 'connected'
+        ? this.blockchain.getEurPerEth?.() ?? null
+        : this.config.eurPerEth ?? null;
+
     return {
       eurPerKwh: eurPerKwh ?? 0,
+      eurPerEth: eurPerEth ?? null,
       configured:
         eurPerKwh != null &&
         eurPerKwh > 0 &&
@@ -886,7 +1429,7 @@ export class SimulationEngine {
     };
   }
 
-  serializeHousehold(household) {
+  serializeHousehold(household, walletStatus = null) {
     const quotaUsedPct =
       household.tokenBalanceKwh != null && household.quotaKwh
         ? clamp(round1((household.tokenBalanceKwh / household.quotaKwh) * 100), 0, 100)
@@ -895,6 +1438,18 @@ export class SimulationEngine {
     let role = 'balanced';
     if (household.surplusKw > 0.05) role = 'producer';
     else if (household.deficitKw > 0.05) role = 'consumer';
+
+    const walletAddress =
+      walletStatus?.address ?? household.walletAddress ?? null;
+    const walletRegistered =
+      walletStatus?.walletRegistered ?? household.walletRegistered ?? false;
+    const walletStatusValue =
+      walletStatus?.status ?? household.walletStatus ?? 'not-configured';
+    const gasBalanceEth =
+      walletStatus?.gasBalanceEth ?? household.gasBalanceEth ?? null;
+    const ethBalanceEth =
+      walletStatus?.ethBalanceEth ?? household.ethBalanceEth ?? gasBalanceEth;
+    const gasReady = walletStatus?.gasReady ?? household.gasReady ?? null;
 
     return {
       id: household.id,
@@ -912,6 +1467,19 @@ export class SimulationEngine {
       role,
       capacityKw: household.capacityKw,
       maxLoadKw: household.maxLoadKw,
+      walletAddress,
+      walletSignerAddress:
+        walletStatus?.address ?? household.walletSignerAddress ?? null,
+      walletRegistered,
+      walletStatus: walletStatusValue,
+      walletNote: walletStatus?.walletNote ?? household.walletNote ?? null,
+      gasBalanceEth,
+      ethBalanceEth,
+      gasReady,
+      walletExposedAddress:
+        walletStatus?.exposedWalletAddress ??
+        household.exposedWalletAddress ??
+        null,
     };
   }
 
@@ -929,11 +1497,18 @@ export class SimulationEngine {
       this.households.reduce((sum, household) => sum + household.deficitKw, 0),
     );
     const counts = this.executionCounts();
+    const walletStatuses = this.blockchain.getWalletStatuses?.() ?? [];
+    const walletByChainId = new Map(
+      walletStatuses.map((status) => [status.chainId, status]),
+    );
 
     return {
       serverTime: new Date().toISOString(),
       simulation: {
-        mode: 'manual',
+        mode: this.executionMode,
+        executionMode: this.executionMode,
+        automaticExecution: this.executionMode === 'automatic',
+        autoExecutionReady: this.canAutoExecute(),
         status: this.workflowStatus,
         workflowStatus: this.workflowStatus,
         startedAt: this.startedAt,
@@ -958,6 +1533,7 @@ export class SimulationEngine {
         totalExchangedKwh: this.totalExchangedKwh,
         totalCostEur: this.totalCostEur,
         tariff: this.getTariffInfo(),
+        payment: this.blockchain.getPaymentInfo?.() ?? null,
       },
       summary: {
         productionKw,
@@ -969,7 +1545,7 @@ export class SimulationEngine {
         householdCount: this.households.length,
       },
       households: this.households.map((household) =>
-        this.serializeHousehold(household),
+        this.serializeHousehold(household, walletByChainId.get(household.chainId)),
       ),
       chart: this.chart.map((point) => ({ ...point })),
       proposedMatches: this.proposedMatches.map((match) => ({ ...match })),
@@ -984,6 +1560,7 @@ export class SimulationEngine {
       transactions: this.transactions,
       blockchain: this.blockchain.getStatus(),
       tariff: this.getTariffInfo(),
+      executionMode: this.executionMode,
       total: this.transactions.length,
     };
   }

@@ -1,5 +1,13 @@
+import { CopyButton } from '@/components/copy-button';
 import { RoleBadge } from '@/components/status-pill';
-import { formatKwh, formatKw, formatPercent } from '@/lib/format';
+import {
+  formatEth,
+  formatKwh,
+  formatKw,
+  formatPercent,
+  shortAddress,
+  walletStatusLabel,
+} from '@/lib/format';
 
 function primaryState(household) {
   if (household.surplusKw > 0.05) {
@@ -207,6 +215,58 @@ export function HouseholdCard({
             On-chain balances unavailable
           </div>
         )}
+      </div>
+
+      <div className="household-wallet">
+        <div className="household-wallet-head">
+          <span className="household-wallet-label">Household wallet</span>
+          <span
+            className={`wallet-state wallet-state-${household.walletStatus || 'not-configured'}`}
+          >
+            {walletStatusLabel(household.walletStatus)}
+          </span>
+        </div>
+
+        {household.walletAddress ? (
+          <div className="household-wallet-address">
+            <span className="mono" title={household.walletAddress}>
+              {shortAddress(household.walletAddress, 8, 6)}
+            </span>
+            <CopyButton
+              value={household.walletAddress}
+              label="household wallet address"
+            />
+          </div>
+        ) : (
+          <div className="household-wallet-empty">No wallet configured</div>
+        )}
+
+        <div className="household-wallet-meta">
+          <span>
+            {household.ethBalanceEth == null
+              ? 'ETH balance unknown'
+              : formatEth(household.ethBalanceEth)}
+          </span>
+          <span>
+            {household.walletRegistered
+              ? 'Registered on-chain'
+              : 'Not registered on-chain'}
+          </span>
+        </div>
+
+        <div className="household-wallet-meta">
+          <span>
+            {household.role === 'consumer'
+              ? 'Buyer pays energy + gas'
+              : household.role === 'producer'
+                ? 'Seller receives ETH'
+                : 'Can buy or sell'}
+          </span>
+        </div>
+
+        {household.walletNote && !household.walletAddress ? (
+          <p className="household-wallet-note">{household.walletNote}</p>
+        ) : null}
       </div>
     </article>
   );

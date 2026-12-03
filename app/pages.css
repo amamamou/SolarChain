@@ -198,6 +198,121 @@ a.hash-value:hover {
   white-space: nowrap;
 }
 
+.tx-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.deployment-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 7.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.deployment-badge.is-current {
+  border-color: #d8e9df;
+  background: var(--green-50);
+  color: var(--green-700);
+}
+
+.deployment-badge.is-legacy {
+  border-color: #ecd9b5;
+  background: var(--amber-100);
+  color: var(--amber-700);
+}
+
+.deployment-badge.is-local {
+  background: var(--surface-sunken);
+  color: var(--muted-2);
+}
+
+.tx-block {
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.wallet-line {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 1px;
+}
+
+.wallet-line code {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.wallet-missing {
+  color: var(--muted-2);
+  font-size: 8px;
+  font-style: italic;
+}
+
+.onchain-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 160px;
+}
+
+.onchain-address {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--muted-2);
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.onchain-address code {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: -0.02em;
+}
+
+.sender-check {
+  color: var(--green-700);
+  font-size: 8px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.sender-check.is-legacy {
+  color: var(--amber-700);
+}
+
+.status-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 180px;
+}
+
+.status-stack small {
+  color: var(--muted-2);
+  font-size: 8px;
+  line-height: 1.35;
+}
+
 .table-footer {
   display: flex;
   align-items: center;

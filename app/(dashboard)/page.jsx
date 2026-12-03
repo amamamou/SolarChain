@@ -112,9 +112,9 @@ export default function OverviewPage() {
 
       <p className="page-note">
         <strong>Reading the dashboard:</strong> power values come from the most
-        recent manual simulation run and stay unchanged until you click Run
-        simulation again. Energy tokens and history change only after Execute
-        exchanges succeeds, over a {windowLabel(simulation.windowHours)}.
+        recent simulation run and stay unchanged until you run another one.
+        Energy tokens and history change only after an exchange is confirmed,
+        over a {windowLabel(simulation.windowHours)}.
       </p>
     </>
   );

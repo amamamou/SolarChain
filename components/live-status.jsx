@@ -46,11 +46,11 @@ export function LiveStatus() {
   } else if (simulation?.workflowStatus === 'error') {
     label = workflowStatusLabel('error');
     dotClass = 'is-error';
-    detail = 'Check the manual controls';
+    detail = 'Check the simulation controls';
   }
 
   return (
-    <div className="live-status" title={error || 'Manual workflow status'}>
+    <div className="live-status" title={error || 'Workflow status'}>
       <span className={`status-dot ${dotClass}`} />
       <span className="live-copy">
         <span className="live-label">{label}</span>
